@@ -81,6 +81,7 @@ class ModelParams(ParamGroup):
         self._white_background = False
         self.data_device = "cuda"
         self.eval = False
+        self.n_views = 0  # repro: > 0 = FSGS sparse split (Colmap) / DietNeRF 8 views (Blender), see dataset_readers
 
         self.opecity_correction = False
         self.sh_degree = 3

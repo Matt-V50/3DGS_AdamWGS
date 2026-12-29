@@ -44,10 +44,10 @@ class Scene:
         self.train_cameras = {}
         self.test_cameras = {}
         if os.path.exists(os.path.join(args.source_path, "sparse")):
-            scene_info = sceneLoadTypeCallbacks["Colmap"](args.source_path, args.images, args.eval, args_dict=args_dict)
+            scene_info = sceneLoadTypeCallbacks["Colmap"](args.source_path, args.images, args.eval, args_dict=args_dict, n_views=args.n_views)
         elif os.path.exists(os.path.join(args.source_path, "transforms_train.json")):
             Log.info("Found transforms_train.json file, assuming Blender data set!")
-            scene_info = sceneLoadTypeCallbacks["Blender"](args.source_path, args.white_background, args.eval)
+            scene_info = sceneLoadTypeCallbacks["Blender"](args.source_path, args.white_background, args.eval, n_views=args.n_views)
         else:
             assert False, "Could not recognize scene type!"
 
@@ -55,11 +55,8 @@ class Scene:
             with open(scene_info.ply_path, 'rb') as src_file, open(os.path.join(self.exp_path, "input.ply") , 'wb') as dest_file:
                 dest_file.write(src_file.read())
 
-            if os.path.exists(scene_info.ply_path):
-                os.remove(scene_info.ply_path)
-                Log.info(f"The file {scene_info.ply_path} has been removed successfully.")
-            else:
-                Log.info(f"The file {scene_info.ply_path} does not exist.")
+            # repro: the official code deletes scene_info.ply_path here, i.e. the dataset's own sparse/0/points3D.ply,
+            # <n>_views/dense/fused.ply or the Blender points3d.ply (regenerated at random next time). Shared data: kept
                 
             json_cams = []
             camlist = []
@@ -86,12 +83,12 @@ class Scene:
             self.test_cameras[resolution_scale] = cameraList_from_camInfos(scene_info.test_cameras, resolution_scale, args)
 
         if self.loaded_iter:
-            self.gaussians.load_ply(os.path.join(self.model_path, "point_cloud", "point_cloud_iteration_" + str(self.loaded_iter), "_.ply"))
+            self.gaussians.load_ply(os.path.join(self.model_path, "point_cloud", "iteration_" + str(self.loaded_iter), "point_cloud.ply"))
         else:
             self.gaussians.create_from_pcd(scene_info.point_cloud, self.cameras_extent)
 
     def save(self, iteration):
-        point_cloud_path = os.path.join(self.model_path, "point_cloud", "point_cloud_iteration_" + str(iteration), "_.ply")
+        point_cloud_path = os.path.join(self.model_path, "point_cloud", "iteration_" + str(iteration), "point_cloud.ply")  # repro: 3DGS naming
         self.gaussians.save_ply(point_cloud_path)
 
     def getTrainCameras(self, scale=1.0):

@@ -132,7 +132,7 @@ def storePly(path, xyz, rgb):
     print("Writing ply file to: ", path)
     ply_data.write(path)
 
-def readColmapSceneInfo(path, images, eval, llffhold=8, args_dict=None):
+def readColmapSceneInfo(path, images, eval, llffhold=8, args_dict=None, n_views=0):
     Log.info("loading data training info from {}".format(path))
 
     try:
@@ -159,9 +159,25 @@ def readColmapSceneInfo(path, images, eval, llffhold=8, args_dict=None):
         train_cam_infos = cam_infos
         test_cam_infos = []
 
+    if n_views > 0:
+        # repro: FSGS / DropGaussian sparse split: n views evenly (np.linspace, Python-3 rounding) from the non-test
+        # images, initial points from those n views only (<n>_views/dense/fused.ply, the n-view COLMAP pipeline)
+        assert eval, "--n_views needs --eval"
+        idx_sub = [round(i) for i in np.linspace(0, len(train_cam_infos) - 1, n_views)]
+        train_cam_infos = [c for idx, c in enumerate(train_cam_infos) if idx in idx_sub]
+        assert len(train_cam_infos) == n_views
+        split_file = os.path.join(path, f"{n_views}_views", "split.json")
+        if os.path.exists(split_file):
+            with open(split_file) as f:
+                want = sorted(os.path.splitext(n)[0] for n in json.load(f)["train"])
+            assert sorted(os.path.splitext(c.image_name)[0] for c in train_cam_infos) == want, "train views differ from split.json"
+
     nerf_normalization = getNerfppNorm(train_cam_infos)
 
     ply_path = os.path.join(path, "sparse/0/points3D.ply")
+    if n_views > 0:
+        ply_path = os.path.join(path, f"{n_views}_views", "dense", "fused.ply")
+        assert os.path.exists(ply_path), ply_path
     bin_path = os.path.join(path, "sparse/0/points3D.bin")
     txt_path = os.path.join(path, "sparse/0/points3D.txt")
 
@@ -303,12 +319,19 @@ def readCamerasFromTransforms(path, transformsfile, white_background, extension=
             
     return cam_infos
 
-def readNerfSyntheticInfo(path, white_background, eval, extension=".png"):
+def readNerfSyntheticInfo(path, white_background, eval, extension=".png", n_views=0):
     print("Reading Training Transforms")
     train_cam_infos = readCamerasFromTransforms(path, "transforms_train.json", white_background, extension)
     print("Reading Test Transforms")
     test_cam_infos = readCamerasFromTransforms(path, "transforms_test.json", white_background, extension)
     
+    if n_views > 0:
+        # repro: DietNeRF / FreeNeRF / FSGS 8 training views; every 8th test image (DNGaussian / FSGS / CoR-GS)
+        assert eval and n_views == 8, "Blender sparse split is defined for 8 views with --eval"
+        train_cam_infos = [c for idx, c in enumerate(train_cam_infos) if idx in [2, 16, 26, 55, 73, 76, 86, 93]]
+        assert len(train_cam_infos) == n_views
+        test_cam_infos = test_cam_infos[::8]
+
     if not eval:
         train_cam_infos.extend(test_cam_infos)
         test_cam_infos = []

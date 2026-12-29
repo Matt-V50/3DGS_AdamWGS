@@ -17,7 +17,11 @@ def init(args, is_inference = False):
     path_new = os.path.join(* file_split[:-2])
     abspath = "/" + path_new
 
-    if args.config:
+    if getattr(args, "model_path", None):
+        # repro: everything (point clouds, logs, args) directly in -m, the 3DGS layout
+        exp_dir = os.path.abspath(args.model_path)
+        expiname = os.path.basename(exp_dir)
+    elif args.config:
         checkpoint_root = os.path.join(abspath, 'checkpoint')
         yaml_path = args.config
         path_split = yaml_path.split('/')  
@@ -27,7 +31,7 @@ def init(args, is_inference = False):
     else:
         NotImplementedError("No config file provided")
 
-    model_path = os.path.join(exp_dir, "model")  # saving ckpt point
+    model_path = exp_dir if getattr(args, "model_path", None) else os.path.join(exp_dir, "model")  # saving ckpt point
     summary_path = os.path.join(exp_dir, "summary")
     output_dir = os.path.join(exp_dir, "output")  # using for testing
     data_analysis_dir = os.path.join(exp_dir, "data_analysis")  # using for data tracking

@@ -19,6 +19,7 @@ from scene import Scene, GaussianModel
 from utils.general_utils import safe_state
 #import uuid
 import numpy as np
+import json
 #import wandb
 from tqdm import tqdm
 from utils.image_utils import psnr
@@ -43,6 +44,40 @@ from utils.init import init, init_info
 losses = ["l1_loss", "ssim_loss", "alpha_regul", "total_loss", "iter_time"]
 dens_statistic_dict = {"n_points_cloned": 0, "n_points_split": 0, "n_points_pruned": 0, "opacity_threshold": 0}
 
+class Timer:
+    """repro: the user's DRK training-time protocol (as in the Matt-V50/gaussian-splatting fork): CUDA-event time of
+    forward + backward (render) and of densification + optimizer step + the method's own post-step work (optim)."""
+    def __init__(self):
+        self._iter_start = torch.cuda.Event(enable_timing = True)
+        self._iter_end = torch.cuda.Event(enable_timing = True)
+        self._optim_start = torch.cuda.Event(enable_timing = True)
+        self._optim_end = torch.cuda.Event(enable_timing = True)
+        self.total_render_time = 0.0
+        self.total_optim_time = 0.0
+
+    def iter_start(self):
+        self._iter_start.record()
+
+    def iter_end(self):
+        self._iter_end.record()
+        torch.cuda.synchronize()
+        self.total_render_time += self._iter_start.elapsed_time(self._iter_end) / 1e3
+
+    def optim_start(self):
+        self._optim_start.record()
+
+    def optim_end(self):
+        self._optim_end.record()
+        torch.cuda.synchronize()
+        self.total_optim_time += self._optim_start.elapsed_time(self._optim_end) / 1e3
+
+    @property
+    def metrics(self):
+        return {"train_times": self.total_render_time + self.total_optim_time,
+                "train_render_times": self.total_render_time,
+                "train_optimal_times": self.total_optim_time}
+
+
 def training(model, opt, pipe, testing_iterations, saving_iterations, checkpoint_iterations ,checkpoint, debug_from, args_dict):
     first_iter = 0
     tb_writer = tb_init(args_dict)
@@ -61,8 +96,7 @@ def training(model, opt, pipe, testing_iterations, saving_iterations, checkpoint
     bg_color = [1, 1, 1] if model.white_background else [0, 0, 0]
     background = torch.tensor(bg_color, dtype=torch.float32, device="cuda")
 
-    iter_start = torch.cuda.Event(enable_timing = True)
-    iter_end = torch.cuda.Event(enable_timing = True)
+    timer = Timer()  # repro (replaces the per-iteration iter_start / iter_end events)
 
     viewpoint_stack = None
     ema_loss_for_log = 0.0
@@ -118,7 +152,7 @@ def training(model, opt, pipe, testing_iterations, saving_iterations, checkpoint
             except Exception as e:
                 network_gui.conn = None
 
-        iter_start.record()
+        timer.iter_start()
         
         xyz_lr =  gaussians.update_learning_rate(iteration)
 
@@ -182,7 +216,7 @@ def training(model, opt, pipe, testing_iterations, saving_iterations, checkpoint
         # backwords
         loss.backward()
 
-        iter_end.record()
+        timer.iter_end()
 
         with torch.no_grad():
             # Progress bar
@@ -198,15 +232,15 @@ def training(model, opt, pipe, testing_iterations, saving_iterations, checkpoint
                 progress_bar.close()
 
 
-            results_dict={"pixel_number": gaussians.num_primitives,
-                          "l1_loss": Ll1,
-                          "ssim_loss": Lssim,
-                          "alpha_regul": Lalpha_regul,
-                          "total_loss": loss,
-                          "iter_time": iter_start.elapsed_time(iter_end)}
-
-            # Log and save
-            training_report(tb_writer, iteration, l1_loss, testing_iterations, scene, render, (pipe, background), results_dict, args_dict, loss_aggregator, dens_statistic_dict)
+            # repro: training_report off (in-training test renders / tensorboard; metrics come from evaluate_metrics.py)
+            # results_dict={"pixel_number": gaussians.num_primitives,
+            #               "l1_loss": Ll1,
+            #               "ssim_loss": Lssim,
+            #               "alpha_regul": Lalpha_regul,
+            #               "total_loss": loss,
+            #               "iter_time": iter_start.elapsed_time(iter_end)}
+            # training_report(tb_writer, iteration, l1_loss, testing_iterations, scene, render, (pipe, background), results_dict, args_dict, loss_aggregator, dens_statistic_dict)
+            timer.optim_start()
             gaussians.optimizer_info_update2(visibility_filter.unsqueeze(-1), iteration)
 
             # Densification
@@ -259,6 +293,7 @@ def training(model, opt, pipe, testing_iterations, saving_iterations, checkpoint
             # Restate Regularization
             if use_rsr and (iteration >= rsr_begin) and (iteration <= rsr_end) and (iteration % rsr_interval == 0):
                 gaussians.restate_regularization(iteration, rsr_dict)
+            timer.optim_end()
             
             if (iteration in checkpoint_iterations):
                 Log.info("\n[ITER {}] Saving Checkpoint".format(iteration))
@@ -274,6 +309,8 @@ def training(model, opt, pipe, testing_iterations, saving_iterations, checkpoint
 
                 scene.save(iteration)
 
+    with open(os.path.join(args_dict["path_dict"]["exp_path"], "training_time.json"), 'w') as f:
+        json.dump(timer.metrics, f)
     prim_num = str(int(gaussians.get_xyz.shape[0]))
     with open(os.path.join(args_dict["path_dict"]["exp_path"], 'GS_num:_'+prim_num+"_.txt"), 'w') as file:
             Log.info("The total number of gaussians is {}".format(prim_num))
@@ -387,6 +424,7 @@ if __name__ == "__main__":
     pp = PipelineParams(parser)
     # provide extra add_argument in lp op pp
     parser.add_argument('--config', type=str, default=None, help="path of config file")
+    parser.add_argument('-m', '--model_path', type=str, default=None, help="repro: output directory (overrides checkpoint/<config path>)")
     parser.add_argument('--seed', type=int, default=1, metavar='S', help='random seed (default: 1)')
     parser.add_argument('--deterministic', type=bool, default=True, help="")
 
@@ -411,18 +449,27 @@ if __name__ == "__main__":
                         , help='Whether to write logging into files.')
     
     args = parser.parse_args(sys.argv[1:])
+    # repro: options given on the command line win over the config yaml (from_cfg overwrites them otherwise), so one
+    # official config serves every dataset / split with -s / -i / -r / --n_views / --white_background / --iterations
+    given = {a.dest for a in parser._actions if any(o in sys.argv[1:] for o in a.option_strings)}
+    cli = {k: getattr(args, k) for k in given}
 
     # Initialize system state (RNG)
     init(args)
     lp.from_cfg(args)
     op.from_cfg(args)
     pp.from_cfg(args)
+    for k, v in cli.items():
+        setattr(args, k, v)
+    if "white_background" in given:
+        args.white_bg = args.white_background
     args.save_iterations.append(args.iterations)
     args.white_background = args.white_bg
     safe_state(args.quiet)
     
-    outdoor_scenes=['bicycle', 'flowers', 'garden', 'stump', 'treehill']
-    indoor_scenes=['room', 'counter', 'kitchen', 'bonsai']
+    # repro: the scene-name resolution forcing below only when -i is not given (sparse runs use images with -r 8)
+    outdoor_scenes=[] if "images" in given else ['bicycle', 'flowers', 'garden', 'stump', 'treehill']
+    indoor_scenes=[] if "images" in given else ['room', 'counter', 'kitchen', 'bonsai']
     for scene in outdoor_scenes:
         if scene in args.source_path:
             args.images = "images_4"
@@ -431,12 +478,15 @@ if __name__ == "__main__":
         if scene in args.source_path:
             args.images = "images_2"
             Log.info("Using images_2 for indoor scenes")
-    if 'playroom' in args.source_path:
+    if 'playroom' in args.source_path and "images" not in given:
         args.images = "images"
         Log.info("reset to images")
 
     
     save_args(args, args.path_dict["exp_path"], lp, pp, op, filename='total_args.json')
+    # repro: the full args (config + command line) for evaluate_metrics.py
+    with open(os.path.join(args.path_dict["exp_path"], "repro_args.json"), "w") as f:
+        json.dump({k: v for k, v in vars(args).items() if isinstance(v, (str, int, float, bool, list, dict, type(None)))}, f, indent=1)
 
     # Start GUI server, configure and run training
     while True :
